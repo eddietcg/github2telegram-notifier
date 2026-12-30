@@ -2,27 +2,33 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## What this is
+GitHub webhook receiver on Vercel Functions: verify signature → format event → post a card to a Lark (Feishu) group.
 
-A GitHub webhook receiver deployed as Vercel Serverless Functions. GitHub sends webhook events to an endpoint under `/api`; the function verifies the signature, formats the event into a message, and forwards it to a Lark (Feishu) group via an incoming-webhook bot.
-
-Despite the repo name, the project originally sent notifications to Telegram — `lib/sendMsg.js` still contains that Telegram implementation, but no endpoint imports it anymore. All four endpoints under `api/` now import `lib/sendLark.js` (also aliased as `sendMsg` in those files). Treat `lib/sendMsg.js` as dead code unless asked to revive/remove it.
+The repo name, `README.md`, `lib/sendMsg.js` and the `TG_*` env vars are leftovers from the original Telegram version. The live sender is `lib/sendLark.js`, which the handlers import under the name `sendMsg`.
 
 ## Commands
 
-There are no npm scripts (build/test/lint) defined in `package.json`. Dependencies: `npm install`. This is a plain Vercel Serverless Functions project (routing defined in `vercel.json`), so local dev/preview is via the Vercel CLI (`vercel dev`) and deployment via `vercel` / a Vercel git integration.
+There is no build, lint or test script. Check message formatting locally, without sending:
 
-## Architecture
+```sh
+node -e 'require("./lib/eventSwitch").eventSwitch("ping",{repository:{full_name:"o/r",html_url:"https://x"},sender:{},zen:"hi"}).then(console.log)'
+```
 
-- `vercel.json` rewrites every incoming path to `/api/$1`, so each file in `api/` is effectively an independent webhook endpoint reachable at its own URL (e.g. `/core`, `/shell`, `/template`, or `/` for `index.js`).
-- `api/index.js`, `api/core.js`, `api/shell.js`, `api/template.js` are near-duplicate handlers. Each does the same four steps — read `req.body`, verify the GitHub signature, build a message via `eventSwitch`, send it via `sendLark` — and differ **only** in the `type` string passed to `sendMsg.sendMsg(Msg, type)`. That `type` selects which Lark webhook URL env var is used, so different GitHub repos point their webhook at a different endpoint file to route notifications into different Lark chats (`index.js` → `LARK_WEBHOOK_URL`, `core.js` → `LARK_WEBHOOK_URL_CORE`, `shell.js` → `LARK_WEBHOOK_URL_SHELL`, `template.js` → `LARK_WEBHOOK_URL_TEMPLATE`). When adding a new destination, copy one of these files rather than adding branching logic to a single handler.
-- `lib/verifyWebhook.js` validates the `x-hub-signature-256` header via HMAC-SHA256 against `GH_HOOK_SECRET`. Verification is **skipped entirely** (always returns `true`) unless `PROD=true` — useful for local testing but means signature checks are opt-in per deployment.
-- `lib/eventSwitch.js` maps a GitHub event (`gh_event` from `x-github-event`) plus the payload body into a formatted message string. Only a subset of GitHub event types is handled (`create`, `ping`, `star`, `push`, `fork`, `delete`, `repository`); unhandled event types fall through and return `undefined`, and events with `body.created`/`body.deleted` set return `""` — both cases are treated by the callers as "nothing to send" and the request still responds 201 without calling Lark.
-- `lib/sendLark.js` builds a Lark "interactive" card (schema 2.0) from the message string and POSTs it to the resolved webhook URL. It parses the message by line position — the header title is built from the message's 4th and 2nd lines — so it is coupled to the exact line layout produced by `eventSwitch.js`'s `msg` template (`Type: ...` / `From: ...` / blank / event-specific line). Changing one requires checking the other.
-- `lib/sendMsg.js` (Telegram) is legacy/unused, kept for reference — see note above.
+Run the endpoints with `vercel dev`. Keep `package-lock.json` untracked: it was removed from the repo on purpose, and `npm install` regenerates it.
 
-## Environment variables
+## Endpoints (`api/`)
 
-- `GH_HOOK_SECRET`, `PROD` — GitHub webhook signature verification (see `lib/verifyWebhook.js`).
-- `LARK_WEBHOOK_URL`, `LARK_WEBHOOK_URL_CORE`, `LARK_WEBHOOK_URL_SHELL`, `LARK_WEBHOOK_URL_TEMPLATE` — per-endpoint Lark incoming webhook URLs, selected by the `type` argument each `api/*.js` file passes to `sendMsg.sendMsg`.
-- `TG_TOKEN`, `TG_CHAT_ID` — only consumed by the unused `lib/sendMsg.js` (Telegram); not read by any currently-wired endpoint.
+- Each file is one endpoint (`/core` → `api/core.js`, `/` → `api/index.js`) feeding one Lark chat. GitHub repos pick their chat by which URL their webhook points at.
+- The handlers are deliberate copies that differ only in the `type` passed to `sendMsg.sendMsg(Msg, type)`. Apply any handler change to every file in `api/`.
+- To add a chat, copy a handler, change `type`, and set `LARK_WEBHOOK_URL_<TYPE>` in Vercel. `sendLark.js` derives the variable name from `type`; `index.js` passes none and uses `LARK_WEBHOOK_URL`.
+- Two failures escape the handlers as unhandled rejections instead of a clean response: Lark never answering (network error or unset URL, so `err.response` is undefined inside the `.catch`), and a payload without `repository` (e.g. organization-level hooks), which makes `eventSwitch` throw.
+
+## Signature verification (`lib/verifyWebhook.js`)
+
+- Signatures are checked only when `PROD=true`; any other value accepts every request.
+- The HMAC covers `JSON.stringify(req.body)` rather than the raw bytes, so the GitHub webhook must use content type `application/json`.
+
+## Messages (`lib/eventSwitch.js` → `lib/sendLark.js`)
+
+- The two files are coupled by line position: `sendLark.js` builds the card title from lines 4 and 2 of the string `eventSwitch.js` returns (`Type:` / `From:` / blank / event line). Change them together.
+- A falsy message means "skip": the handler answers 201 without calling Lark. This covers unhandled event types and any payload with `created` or `deleted` set, so a push that creates or deletes a branch is announced only by the separate `create` / `delete` event.
